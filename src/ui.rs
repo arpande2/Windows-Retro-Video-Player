@@ -13,7 +13,7 @@ const STYLE: u32 = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | 
 #[derive(Clone, Copy)]
 struct State {
     video: HWND, dpi: i32, pos: i64, len: i64, volume: f64, paused: bool, eof: bool,
-    vw: i64, vh: i64, sized: bool, full: bool, hidden: bool, drag: u8, mouse: LPARAM,
+    vw: i64, vh: i64, sized: bool, full: bool, hidden: bool, drag: u8, mouse: POINT, speed: f64, hover: i32,
     before: WINDOWPLACEMENT,
 }
 thread_local!(static STATE: Cell<State> = Cell::new(unsafe { zeroed() }));
@@ -37,7 +37,20 @@ unsafe fn monitor(w: HWND) -> MONITORINFO {
 fn key(w: i32, i: i32) -> RECT { rect(w - px(52) - i * px(60), px(8), px(44), px(32)) } // 0 close, 1 max, 2 min
 fn seek_bar(w: i32, h: i32) -> RECT { rect(px(24), h - px(90), w - px(48), px(10)) }
 fn play_key(h: i32) -> RECT { rect(px(24), h - px(64), px(64), px(44)) }
-fn vol_bar(w: i32, h: i32) -> RECT { rect(w - px(164), h - px(49), px(140), px(14)) }
+fn vol_bar(w: i32, h: i32) -> RECT { rect(w - px(224), h - px(49), px(140), px(14)) }
+fn full_key(w: i32, h: i32) -> RECT { rect(w - px(68), h - px(58), px(44), px(32)) }
+fn speed_key(w: i32, h: i32) -> RECT { rect(w - px(352), h - px(58), px(72), px(32)) }
+fn grow(r: RECT) -> RECT { RECT { top: r.top - px(8), bottom: r.bottom + px(8), ..r } }
+const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+fn set_speed(up: bool, wrap: bool) {
+    let now = st().speed;
+    let next = if up {
+        SPEEDS.iter().copied().find(|&v| v > now + 0.01).unwrap_or(if wrap { SPEEDS[0] } else { SPEEDS[5] })
+    } else {
+        SPEEDS.iter().rev().copied().find(|&v| v < now - 0.01).unwrap_or(SPEEDS[0])
+    };
+    mpv().command(&["set", "speed", &next.to_string()]);
+}
 
 unsafe fn fill(dc: HDC, r: RECT, rgb: u32) {
     SetDCBrushColor(dc, (rgb >> 16) | (rgb & 0xff00) | ((rgb & 0xff) << 16));
@@ -126,6 +139,20 @@ unsafe fn paint(win: HWND) {
             let mut of: Vec<u16> = "of ".encode_utf16().collect();
             of.extend(clock(s.len));
             text(dc, px(128) + tw, h - px(52), 16, 0xc09a8e, &of);
+            let k = speed_key(w, h);
+            bevel(dc, k, 0x2b3658, 0x56648f, 0x0a0f1f);
+            text(dc, k.left + px(9), k.top + px(7), 14, 0xfff2ee, &wide(&format!("{}x", s.speed)));
+            let f = full_key(w, h);
+            bevel(dc, f, 0x2b3658, 0x56648f, 0x0a0f1f);
+            icon(dc, f, [27, 17, 0, 17, 27], 0xeef2ff);
+            if s.hover >= 0 && s.len > 0 {
+                let at = (s.hover - sb.left).clamp(0, sb.right - sb.left);
+                let label = clock(s.len * at as i64 / (sb.right - sb.left).max(1) as i64);
+                let lw = px(10) * label.len() as i32;
+                let lx = (s.hover - lw / 2).clamp(sb.left, sb.right - lw);
+                fill(dc, rect(lx, h - px(109), lw, px(17)), 0x2b3658);
+                text(dc, lx + px(6), h - px(108), 12, 0xfff2ee, &label);
+            }
             let v = vol_bar(w, h);
             icon(dc, rect(v.left - px(40), v.top, px(15), v.bottom - v.top), [2, 6, 30, 6, 2], 0xeef2ff);
             let at = v.left + ((v.right - v.left - px(14)) as f64 * s.volume / 100.0) as i32;
@@ -151,7 +178,7 @@ unsafe fn fit(win: HWND) {
     let work = monitor(win).rcWork;
     let (ww, wh, bars) = (work.right - work.left, work.bottom - work.top, px(TOP + BOTTOM));
     let k = (ww as f64 * 0.9 / s.vw as f64).min((wh as f64 * 0.9 - bars as f64) / s.vh as f64).min(1.0);
-    let (w, h) = (((s.vw as f64 * k) as i32).max(px(640)), (s.vh as f64 * k) as i32 + bars);
+    let (w, h) = (((s.vw as f64 * k) as i32).max(px(820)), (s.vh as f64 * k) as i32 + bars);
     SetWindowPos(win, null_mut(), work.left + (ww - w) / 2, work.top + (wh - h) / 2, w, h, SWP_NOZORDER);
 }
 unsafe fn fullscreen(win: HWND) {
@@ -163,7 +190,12 @@ unsafe fn fullscreen(win: HWND) {
         SetWindowLongPtrW(win, GWL_STYLE, ((STYLE & !WS_THICKFRAME) | WS_VISIBLE) as isize);
         let r = monitor(win).rcMonitor;
         SetWindowPos(win, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
-        SetTimer(win, 1, 2500, None);
+        // Hide at once; remember the pointer so the resize itself does not bring the bars back.
+        let mut p: POINT = zeroed();
+        GetCursorPos(&mut p);
+        up(|s| { s.mouse = p; s.hidden = true; s.hover = -1 });
+        KillTimer(win, 1);
+        SetCursor(null_mut());
     } else {
         up(|s| { s.full = false; s.hidden = false });
         SetWindowLongPtrW(win, GWL_STYLE, (STYLE | WS_VISIBLE) as isize);
@@ -207,6 +239,7 @@ unsafe fn events(win: HWND) {
                     4 => up(|s| s.volume = *(p.data as *const f64)),
                     5 => up(|s| s.vw = int()),
                     6 => up(|s| s.vh = int()),
+                    8 => up(|s| s.speed = *(p.data as *const f64)),
                     _ => up(|s| s.eof = flag()),
                 }
                 if e.user == 5 || e.user == 6 { fit(win); }
@@ -254,6 +287,8 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             VK_UP => mpv().command(&["add", "volume", "5"]),
             VK_DOWN => mpv().command(&["add", "volume", "-5"]),
             0x46 => fullscreen(win),
+            VK_OEM_4 => set_speed(false, false),
+            VK_OEM_6 => set_speed(true, false),
             VK_ESCAPE => if st().full { fullscreen(win) } else { DestroyWindow(win); },
             _ => {}
         },
@@ -266,8 +301,9 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             else if inside(key(w, 2), x, y) { ShowWindow(win, SW_MINIMIZE); }
             else if inside(play_key(h), x, y) { toggle_play() }
+            else if inside(speed_key(w, h), x, y) { set_speed(true, true) }
+            else if inside(full_key(w, h), x, y) { fullscreen(win) }
             else {
-                let grow = |r: RECT| RECT { top: r.top - px(8), bottom: r.bottom + px(8), ..r };
                 let kind = if inside(grow(seek_bar(w, h)), x, y) { 1 } else if inside(grow(vol_bar(w, h)), x, y) { 2 } else { 0 };
                 if kind != 0 { up(|s| s.drag = kind); SetCapture(win); drag_to(win, x); }
             }
@@ -280,12 +316,26 @@ unsafe extern "system" fn proc(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         }
         WM_MOUSEMOVE => {
             if st().drag != 0 { drag_to(win, x) }
-            if st().full && lp != st().mouse {
+            let mut p: POINT = zeroed();
+            GetCursorPos(&mut p);
+            let last = st().mouse;
+            if st().hidden && (p.x - last.x).abs().max((p.y - last.y).abs()) < 100 { return 0; }
+            if st().full && (p.x != last.x || p.y != last.y) {
                 SetTimer(win, 1, 2500, None);
                 if st().hidden { up(|s| s.hidden = false); layout(win); }
             }
-            up(|s| s.mouse = lp);
+            up(|s| s.mouse = p);
+            let (w, h) = client(win);
+            let hover = if !st().hidden && inside(grow(seek_bar(w, h)), x, y) { x } else { -1 };
+            if hover != st().hover {
+                up(|s| s.hover = hover);
+                let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: win, dwHoverTime: 0 };
+                TrackMouseEvent(&mut track);
+                InvalidateRect(win, null(), 0);
+            }
         }
+        0x02A3 => { up(|s| s.hover = -1); InvalidateRect(win, null(), 0); } // WM_MOUSELEAVE
+        WM_GETMINMAXINFO => (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: px(820), y: px(420) },
         WM_TIMER => {
             let s = st();
             KillTimer(win, 1);
@@ -326,7 +376,7 @@ pub unsafe fn run() {
     wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
     wc.lpszClassName = class.as_ptr();
     RegisterClassW(&wc);
-    up(|s| { s.dpi = GetDpiForSystem() as i32; s.volume = 100.0 });
+    up(|s| { s.dpi = GetDpiForSystem() as i32; s.volume = 100.0; s.speed = 1.0; s.hover = -1 });
     let win = CreateWindowExW(0, class.as_ptr(), wide(&name).as_ptr(), STYLE, CW_USEDEFAULT, CW_USEDEFAULT,
         px(1120), px(722), null_mut(), null_mut(), instance, null());
     // Disabled, so clicks over the video reach our window. Style 4 paints it black.
@@ -345,7 +395,7 @@ pub unsafe fn run() {
     ] { m.option(k, v); }
     if !m.start(wake, win) { return fail("The video engine could not start."); }
     for (id, n, f) in [(1, "time-pos", mpv::INT64), (2, "duration", mpv::INT64), (3, "pause", mpv::FLAG),
-        (4, "volume", mpv::DOUBLE), (5, "dwidth", mpv::INT64), (6, "dheight", mpv::INT64), (7, "eof-reached", mpv::FLAG)] {
+        (4, "volume", mpv::DOUBLE), (5, "dwidth", mpv::INT64), (6, "dheight", mpv::INT64), (7, "eof-reached", mpv::FLAG), (8, "speed", mpv::DOUBLE)] {
         m.observe(id, n, f);
     }
     crate::log("window created");
