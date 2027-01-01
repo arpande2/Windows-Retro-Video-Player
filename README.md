@@ -33,6 +33,7 @@ Right-click a video, choose **Open with**, browse to `retro-player.exe` and set 
 | Space | Play or pause |
 | Left / Right | Seek 5 seconds |
 | Up / Down | Volume |
+| [ / ] | Slower or faster |
 | F or double-click the video | Fullscreen |
 | Esc | Leave fullscreen, or close |
 
